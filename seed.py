@@ -53,36 +53,4 @@ async def seed():
 
 if __name__ == "__main__":
     asyncio.run(seed())
-
-
-async def seed_demo_users():
-    """Add demo seller and customer accounts."""
-    async with AsyncSessionLocal() as db:
-        # Demo customer
-        existing = await db.execute(select(User).where(User.email == "customer@demo.com"))
-        if not existing.scalar_one_or_none():
-            db.add(User(name="Demo Customer", email="customer@demo.com",
-                        hashed_password=hash_password("demo1234"), role=UserRole.customer))
-            print("✅ Customer: customer@demo.com / demo1234")
-
-        # Demo seller
-        existing2 = await db.execute(select(User).where(User.email == "seller@demo.com"))
-        if not existing2.scalar_one_or_none():
-            seller = User(name="Demo Seller", email="seller@demo.com",
-                          hashed_password=hash_password("demo1234"), role=UserRole.seller,
-                          shop_name="Demo Shop", shop_status=ShopStatus.approved)
-            db.add(seller)
-            await db.flush()
-            db.add(SellerBalance(seller_id=seller.id))
-            db.add(Subscription(seller_id=seller.id, package_name=PackageName.Silver))
-            print("✅ Seller: seller@demo.com / demo1234")
-
-        await db.commit()
-
-
-import asyncio as _asyncio
-if __name__ == "__main__":
-    async def run():
-        await seed()
-        await seed_demo_users()
-    _asyncio.run(run())
+    asyncio.run(seed_demo_users())
