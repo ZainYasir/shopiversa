@@ -60,7 +60,7 @@ async def list_products(
     search: Optional[str] = Query(None),
     category: Optional[str] = Query(None),
     page: int = Query(1, ge=1),
-    limit: int = Query(50, ge=1, le=200),
+    limit: int = Query(500, ge=1, le=2000),
     db: AsyncSession = Depends(get_db),
 ):
     q = select(Product).where(Product.is_available == True)
@@ -251,7 +251,7 @@ async def marketplace_products(
     search: Optional[str] = Query(None),
     category: Optional[str] = Query(None),
     page: int = Query(1, ge=1),
-    limit: int = Query(50, ge=1, le=100),
+    limit: int = Query(500, ge=1, le=2000),
     db: AsyncSession = Depends(get_db),
 ):
     from sqlalchemy.orm import selectinload
