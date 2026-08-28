@@ -1,6 +1,6 @@
 import time
 from typing import Optional
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, distinct
@@ -14,6 +14,42 @@ from app.core.response import ok, err
 router = APIRouter(tags=["Products"])
 
 PACKAGE_LIMITS = {PackageName.Silver: 300, PackageName.Gold: 1000, PackageName.Platinum: 2000}
+
+
+async def gen_unique_product_id(db: AsyncSession) -> int:
+    """Single-row id, collision-checked against the DB (timestamp alone is not
+    guaranteed unique across near-simultaneous requests)."""
+    for _ in range(5):
+        pid = int(time.time() * 1_000_000)
+        exists = await db.execute(select(Product.id).where(Product.id == pid))
+        if not exists.scalar_one_or_none():
+            return pid
+    raise HTTPException(500, "Could not generate a unique product ID, please retry")
+
+
+async def gen_product_id_batch(db: AsyncSession, count: int) -> int:
+    """Reserve `count` consecutive ids for a bulk insert; returns the base id.
+    Checked as a range against the DB so a rapid-fire second bulk upload (or a
+    manual add) landing in the same microsecond window can't collide."""
+    if count == 0:
+        return int(time.time() * 1_000_000)
+    for _ in range(5):
+        base = int(time.time() * 1_000_000)
+        exists = await db.execute(
+            select(Product.id).where(Product.id >= base, Product.id < base + count)
+        )
+        if not exists.first():
+            return base
+    raise HTTPException(500, "Could not allocate unique product IDs, please retry")
+
+
+async def gen_unique_seller_product_id(db: AsyncSession) -> int:
+    for _ in range(5):
+        pid = int(time.time() * 1_000_000)
+        exists = await db.execute(select(SellerProduct.id).where(SellerProduct.id == pid))
+        if not exists.scalar_one_or_none():
+            return pid
+    raise HTTPException(500, "Could not generate a unique seller product ID, please retry")
 
 
 def product_dict(p: Product) -> dict:
@@ -35,6 +71,7 @@ def seller_product_dict(sp: SellerProduct) -> dict:
         "image": gp.image if gp else None,
         "description": gp.description if gp else None,
         "category": gp.category if gp else None,
+        "sellerEmail": sp.seller.email if sp.seller else None,
     }
 
 
@@ -60,7 +97,7 @@ async def list_products(
     search: Optional[str] = Query(None),
     category: Optional[str] = Query(None),
     page: int = Query(1, ge=1),
-    limit: int = Query(500, ge=1, le=2000),
+    limit: int = Query(50, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
 ):
     q = select(Product).where(Product.is_available == True)
@@ -84,6 +121,19 @@ async def get_categories(db: AsyncSession = Depends(get_db)):
     return ok({"categories": cats})
 
 
+# Public — categories that actually have active, purchasable listings in the marketplace
+@router.get("/marketplace/categories")
+async def marketplace_categories(db: AsyncSession = Depends(get_db)):
+    q = select(Product.category, func.count(SellerProduct.id))\
+        .join(SellerProduct, SellerProduct.global_id == Product.id)\
+        .where(SellerProduct.status == ProductStatus.Active, Product.is_available == True,
+               Product.category.isnot(None))\
+        .group_by(Product.category)
+    rows = (await db.execute(q)).all()
+    categories = [{"name": name, "count": count} for name, count in rows]
+    return ok({"categories": categories})
+
+
 @router.get("/products/{product_id}")
 async def get_product(product_id: int, db: AsyncSession = Depends(get_db)):
     result = await db.execute(select(Product).where(Product.id == product_id))
@@ -96,7 +146,8 @@ async def get_product(product_id: int, db: AsyncSession = Depends(get_db)):
 @router.post("/products")
 async def create_product(data: ProductIn, admin: User = Depends(admin_only),
                          db: AsyncSession = Depends(get_db)):
-    p = Product(id=int(time.time() * 1000), **data.model_dump())
+    pid = await gen_unique_product_id(db)
+    p = Product(id=pid, **data.model_dump())
     db.add(p)
     await db.commit()
     await db.refresh(p)
@@ -135,21 +186,52 @@ async def delete_product(product_id: int, admin: User = Depends(admin_only),
 async def bulk_upload(data: dict, admin: User = Depends(admin_only),
                       db: AsyncSession = Depends(get_db)):
     products_list = data.get("products", [])
-    count = 0
+    if not isinstance(products_list, list):
+        return err("'products' must be an array", 400)
+
+    # Reserve one id per row up front (checked against the DB) so a rapid
+    # second bulk upload — or a manual "Add Product" — landing in the same
+    # microsecond window can't collide with this batch's ids.
+    base_id = await gen_product_id_batch(db, len(products_list))
+
+    imported = 0
+    errors = []
     for i, item in enumerate(products_list):
-        p = Product(
-            id=int(time.time() * 1000) + i,
-            name=item.get("name", "Product"),
-            price=float(item.get("price", 0)),
-            category=item.get("category", "General"),
-            stock=int(item.get("stock", 0)),
-            image=item.get("image"),
-            description=item.get("description"),
-        )
-        db.add(p)
-        count += 1
+        try:
+            if not isinstance(item, dict):
+                raise ValueError("row is not a JSON object")
+
+            name = str(item.get("name") or "").strip()
+            if not name:
+                raise ValueError("name is required")
+
+            price = float(item.get("price", 0))
+            if price < 0:
+                raise ValueError("price must be >= 0")
+
+            stock = int(item.get("stock", 0))
+            if stock < 0:
+                raise ValueError("stock must be >= 0")
+
+            image = item.get("image") or None
+            if image and not str(image).lower().startswith(("http://", "https://")):
+                raise ValueError("image must be a full http(s) URL, not a local/relative path")
+
+            category = str(item.get("category") or "General").strip()
+            description = item.get("description")
+        except (ValueError, TypeError) as e:
+            errors.append({"row": i, "name": item.get("name") if isinstance(item, dict) else None, "reason": str(e)})
+            continue
+
+        db.add(Product(
+            id=base_id + i,
+            name=name, price=price, category=category, stock=stock,
+            image=image, description=description,
+        ))
+        imported += 1
+
     await db.commit()
-    return ok({"imported": count})
+    return ok({"imported": imported, "failed": len(errors), "errors": errors})
 
 
 # ── SELLER PRODUCTS ────────────────────────────────
@@ -157,8 +239,9 @@ async def bulk_upload(data: dict, admin: User = Depends(admin_only),
 @router.get("/seller/products")
 async def my_products(user: User = Depends(seller_only), db: AsyncSession = Depends(get_db)):
     from sqlalchemy.orm import selectinload
-    q = select(SellerProduct).options(selectinload(SellerProduct.global_product))\
-        .where(SellerProduct.seller_id == user.id)
+    q = select(SellerProduct).options(
+        selectinload(SellerProduct.global_product), selectinload(SellerProduct.seller)
+    ).where(SellerProduct.seller_id == user.id)
     items = (await db.execute(q)).scalars().all()
     return ok({"products": [seller_product_dict(sp) for sp in items]})
 
@@ -192,7 +275,7 @@ async def import_product(global_id: int, user: User = Depends(seller_only),
         return err("Product already in your store", 400)
 
     sp = SellerProduct(
-        id=int(time.time() * 1000),
+        id=await gen_unique_seller_product_id(db),
         seller_id=user.id,
         global_id=global_id,
         price=gp.price,
@@ -251,16 +334,24 @@ async def marketplace_products(
     search: Optional[str] = Query(None),
     category: Optional[str] = Query(None),
     page: int = Query(1, ge=1),
-    limit: int = Query(500, ge=1, le=2000),
+    limit: int = Query(24, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
 ):
     from sqlalchemy.orm import selectinload
-    q = select(SellerProduct).options(selectinload(SellerProduct.global_product))\
-        .join(Product, SellerProduct.global_id == Product.id)\
+    q = select(SellerProduct).options(
+        selectinload(SellerProduct.global_product), selectinload(SellerProduct.seller)
+    ).join(Product, SellerProduct.global_id == Product.id)\
         .where(SellerProduct.status == ProductStatus.Active, Product.is_available == True)
     if category:
         q = q.where(Product.category == category)
     if search:
         q = q.where(Product.name.ilike(f"%{search}%"))
-    items = (await db.execute(q.offset((page - 1) * limit).limit(limit))).scalars().all()
-    return ok({"products": [seller_product_dict(sp) for sp in items]})
+    count_q = select(func.count()).select_from(q.subquery())
+    total = (await db.execute(count_q)).scalar()
+    q = q.order_by(SellerProduct.created_at.desc()).offset((page - 1) * limit).limit(limit)
+    items = (await db.execute(q)).scalars().all()
+    pages = max(1, (total + limit - 1) // limit)
+    return ok({
+        "products": [seller_product_dict(sp) for sp in items],
+        "total": total, "page": page, "limit": limit, "pages": pages,
+    })
